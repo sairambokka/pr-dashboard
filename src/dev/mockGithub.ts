@@ -30,6 +30,10 @@ interface PrSpec {
   thread?: { path: string; author: string; body: string; daysAgo: number };
   reviews?: ReviewSpec[];
   requests?: RequestSpec[];
+  bot?: boolean;
+  association?: string;
+  failingCheck?: string;
+  mergeState?: string;
 }
 
 const VIEWER = {
@@ -67,6 +71,7 @@ const OPEN: PrSpec[] = [
     createdDaysAgo: 4,
     updatedDaysAgo: 1,
     ci: "FAILURE",
+    failingCheck: "rate-limit",
     reviewDecision: "CHANGES_REQUESTED",
     issueComments: 1,
     reviews: [{ author: "linus", state: "CHANGES_REQUESTED", daysAgo: 1 }],
@@ -118,6 +123,56 @@ const OPEN: PrSpec[] = [
     ci: "PENDING",
     reviewDecision: "REVIEW_REQUIRED",
     requests: [{ login: "ada", daysAgo: 2 }],
+  },
+  {
+    number: 90,
+    title: "Settle refunds ACME-44",
+    author: "ada",
+    repo: "acme/billing",
+    head: "fix/refunds",
+    createdDaysAgo: 1,
+    updatedDaysAgo: 0,
+    ci: "FAILURE",
+    failingCheck: "refund-test",
+    reviewDecision: "REVIEW_REQUIRED",
+  },
+  {
+    number: 12,
+    title: "Document the local mock session",
+    author: "mina",
+    repo: "ada/notes",
+    head: "docs/mock",
+    createdDaysAgo: 1,
+    updatedDaysAgo: 0,
+    ci: "SUCCESS",
+    reviewDecision: "REVIEW_REQUIRED",
+    association: "FIRST_TIME_CONTRIBUTOR",
+  },
+  {
+    number: 9,
+    title: "Fix the notes index",
+    author: "grace",
+    repo: "ada/notes",
+    head: "fix/index",
+    createdDaysAgo: 9,
+    updatedDaysAgo: 6,
+    ci: "SUCCESS",
+    reviewDecision: "REVIEW_REQUIRED",
+    association: "COLLABORATOR",
+    mergeState: "BEHIND",
+  },
+  {
+    number: 4,
+    title: "Bump vite from 8.0.1 to 8.0.12",
+    author: "dependabot[bot]",
+    repo: "ada/notes",
+    head: "dependabot/npm/vite",
+    createdDaysAgo: 2,
+    updatedDaysAgo: 2,
+    ci: "SUCCESS",
+    reviewDecision: null,
+    bot: true,
+    association: "CONTRIBUTOR",
   },
 ];
 
@@ -200,7 +255,8 @@ export function mockGithub(query: string, variables: Record<string, unknown>): u
   if (query.includes("query RepoStats")) return repoStatsResponse(variables);
   if (query.includes("query Hist")) return historyResponse(variables);
   if (query.includes("query Turnaround")) return turnaroundResponse(variables);
-  if (query.includes("query AwaitingReview")) return { data: { search: { issueCount: 0, nodes: [] } } };
+  if (query.includes("query AwaitingReview")) return searchBucket(String(variables.searchQ ?? ""));
+  if (query.includes("query Today")) return todayResponse(variables);
   if (query.includes("query InvolvedPRs")) return involvedResponse();
   if (query.includes("viewer { id login }")) {
     return { data: { viewer: { id: MOCK_USER.id, login: MOCK_USER.login } } };
@@ -221,10 +277,59 @@ function repositoryResponse(variables: Record<string, unknown>): unknown {
       viewer: VIEWER,
       repository: {
         createdAt: isoDaysAgo(420),
-        pullRequests: { nodes },
+        pullRequests: { totalCount: nodes.length, nodes },
       },
     },
   };
+}
+
+function searchBucket(searchQ: string): unknown {
+  const nodes = OPEN.filter((pr) => matchesSearch(pr, searchQ)).map((pr) => ({
+    ...toOpenNode(pr),
+    repository: { nameWithOwner: pr.repo },
+  }));
+  return { data: { search: { issueCount: nodes.length, nodes } } };
+}
+
+function todayResponse(variables: Record<string, unknown>): unknown {
+  const bucket = (searchQ: string) => {
+    const nodes = OPEN.filter((pr) => matchesSearch(pr, searchQ)).map((pr) => ({
+      ...toOpenNode(pr),
+      repository: { nameWithOwner: pr.repo },
+    }));
+    return { issueCount: nodes.length, nodes };
+  };
+  return {
+    data: {
+      viewer: VIEWER,
+      rateLimit: {
+        remaining: 4800,
+        resetAt: new Date(Date.now() + 3_600_000).toISOString(),
+        cost: 1,
+      },
+      review: bucket(String(variables.reviewQ ?? "")),
+      authored: bucket(String(variables.authoredQ ?? "")),
+      owned: bucket(String(variables.ownedQ ?? "")),
+    },
+  };
+}
+
+function matchesSearch(pr: PrSpec, searchQ: string): boolean {
+  if (searchQ.includes("is:open") && (pr.closedDaysAgo != null || pr.mergedDaysAgo != null)) return false;
+  const repo = searchQ.match(/repo:(\S+)/)?.[1];
+  if (repo && pr.repo !== repo) return false;
+  const positiveAuthor = searchQ.match(/(?:^|\s)author:(\S+)/)?.[1];
+  if (positiveAuthor && pr.author !== (positiveAuthor === "@me" ? MOCK_USER.login : positiveAuthor)) return false;
+  const negatedAuthor = searchQ.match(/-author:(\S+)/)?.[1];
+  if (negatedAuthor && pr.author === (negatedAuthor === "@me" ? MOCK_USER.login : negatedAuthor)) return false;
+  const requested = searchQ.match(/review-requested:(\S+)/)?.[1];
+  if (requested) {
+    const login = requested === "@me" ? MOCK_USER.login : requested;
+    if (!pr.requests?.some((request) => request.login === login)) return false;
+  }
+  const owner = searchQ.match(/(?:^|\s)user:(\S+)/)?.[1];
+  if (owner && pr.repo.split("/")[0] !== (owner === "@me" ? MOCK_USER.login : owner)) return false;
+  return true;
 }
 
 function involvedResponse(): unknown {
@@ -343,7 +448,10 @@ function toOpenNode(pr: PrSpec): Record<string, unknown> {
     isDraft: Boolean(pr.isDraft),
     updatedAt: isoDaysAgo(pr.updatedDaysAgo),
     createdAt: isoDaysAgo(pr.createdDaysAgo),
-    author: { login: pr.author },
+    author: { __typename: pr.bot ? "Bot" : "User", login: pr.author },
+    authorAssociation:
+      pr.association ?? (pr.author === "ada" ? "OWNER" : pr.bot ? "CONTRIBUTOR" : "MEMBER"),
+    mergeStateStatus: pr.mergeState ?? "CLEAN",
     headRefName: pr.head,
     baseRefName: "main",
     comments: { totalCount: pr.issueComments ?? 0 },
@@ -377,9 +485,23 @@ function toOpenNode(pr: PrSpec): Record<string, unknown> {
       })),
     },
     commits: {
-      nodes: pr.ci
-        ? [{ commit: { statusCheckRollup: { state: pr.ci } } }]
-        : [{ commit: { statusCheckRollup: null } }],
+      nodes: [
+        {
+          commit: {
+            statusCheckRollup: pr.ci
+              ? {
+                  state: pr.ci,
+                  contexts: {
+                    nodes:
+                      pr.ci === "FAILURE"
+                        ? [{ name: pr.failingCheck ?? "test", conclusion: "FAILURE" }]
+                        : [{ name: "test", conclusion: "SUCCESS" }],
+                  },
+                }
+              : null,
+          },
+        },
+      ],
     },
     reviewRequests: {
       nodes: (pr.requests ?? []).map((request) => ({

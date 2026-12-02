@@ -36,9 +36,30 @@ export function CheatsheetOverlay({ open, onClose }: Props) {
             <tbody>
               <tr>
                 <td>
+                  <span className="kbd-row">
+                    <kbd>J</kbd>
+                    <kbd>K</kbd>
+                  </span>
+                </td>
+                <td>Move through the Today queue</td>
+              </tr>
+              <tr>
+                <td>
+                  <kbd>O</kbd>
+                </td>
+                <td>Open the selected pull request</td>
+              </tr>
+              <tr>
+                <td>
+                  <kbd>S</kbd>
+                </td>
+                <td>Snooze the selected pull request for 4 hours</td>
+              </tr>
+              <tr>
+                <td>
                   <kbd>R</kbd>
                 </td>
-                <td>Refresh active tab</td>
+                <td>Refresh</td>
               </tr>
               <tr>
                 <td>
@@ -50,17 +71,11 @@ export function CheatsheetOverlay({ open, onClose }: Props) {
                 <td>
                   <kbd>2</kbd>
                 </td>
-                <td>Activity tab</td>
-              </tr>
-              <tr>
-                <td>
-                  <kbd>3</kbd>
-                </td>
                 <td>Insights tab</td>
               </tr>
               <tr>
                 <td>
-                  <kbd>4</kbd>
+                  <kbd>3</kbd>
                 </td>
                 <td>Linear tab</td>
               </tr>

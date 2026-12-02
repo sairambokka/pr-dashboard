@@ -6,6 +6,7 @@ query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     createdAt
     pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      totalCount
       nodes {
         number
         title
@@ -33,13 +34,22 @@ query($owner: String!, $name: String!) {
           }
         }
         reviewDecision
+        mergeStateStatus
         reviews(last: 30) {
           nodes { state author { login } submittedAt }
         }
         commits(last: 1) {
           nodes {
             commit {
-              statusCheckRollup { state }
+              statusCheckRollup {
+                state
+                contexts(first: 20) {
+                  nodes {
+                    ... on CheckRun { name conclusion }
+                    ... on StatusContext { context state }
+                  }
+                }
+              }
             }
           }
         }
@@ -138,6 +148,8 @@ export interface PRSummary {
   approvers: string[];
   changeRequesters: string[];
   ciState: CiState | null;
+  failingCheck: string | null;
+  mergeStateStatus: string | null;
   latestReviewSubmittedAt: string | null;
   reviewRequestedReviewers: Array<{ kind: "user" | "team"; name: string }>;
   reviewRequestedTimes: Array<{ createdAt: string; reviewerLogin: string | null; teamSlug: string | null }>;
@@ -186,9 +198,22 @@ type GqlPRNode = {
       submittedAt: string | null;
     }>;
   };
+  mergeStateStatus?: string | null;
   commits: {
     nodes: Array<{
-      commit: { statusCheckRollup: { state: PRSummary["ciState"] } | null };
+      commit: {
+        statusCheckRollup: {
+          state: PRSummary["ciState"];
+          contexts?: {
+            nodes: Array<{
+              name?: string | null;
+              conclusion?: string | null;
+              context?: string | null;
+              state?: string | null;
+            } | null>;
+          };
+        } | null;
+      };
     }>;
   };
   reviewRequests: {
@@ -210,6 +235,7 @@ interface GqlResp {
     repository: {
       createdAt: string;
       pullRequests: {
+        totalCount?: number;
         nodes: GqlPRNode[];
       };
     };
@@ -244,7 +270,9 @@ function parsePullRequestNode(node: GqlPRNode, viewerLogin: string): PRSummary {
     return sum + t.comments.totalCount;
   }, 0);
   const issueCommentCount = node.comments.totalCount;
-  const ci = node.commits.nodes[0]?.commit.statusCheckRollup?.state ?? null;
+  const rollup = node.commits.nodes[0]?.commit.statusCheckRollup ?? null;
+  const ci = rollup?.state ?? null;
+  const failingCheck = failingCheckName(rollup);
 
   const latestByAuthor = new Map<string, { state: ReviewState; at: string }>();
   let latestReviewSubmittedAt: string | null = null;
@@ -317,6 +345,8 @@ function parsePullRequestNode(node: GqlPRNode, viewerLogin: string): PRSummary {
     approvers,
     changeRequesters,
     ciState: ci,
+    failingCheck,
+    mergeStateStatus: node.mergeStateStatus ?? null,
     latestReviewSubmittedAt,
     reviewRequestedReviewers,
     reviewRequestedTimes,
@@ -333,6 +363,8 @@ export async function fetchMyPRs(
   repo: { createdAt: string };
   prs: PRSummary[];
   allPrs: PRSummary[];
+  /** Open pull requests in the repo, including ones past the 100-row page. */
+  openCount: number;
 }> {
   const res = await fetch(GQL_URL, {
     method: "POST",
@@ -362,7 +394,34 @@ export async function fetchMyPRs(
     if (n.author?.login === login) prs.push(parsed);
   }
 
-  return { viewer, repo: { createdAt: json.data.repository.createdAt }, prs, allPrs };
+  const openCount = json.data.repository.pullRequests.totalCount ?? nodes.length;
+  return { viewer, repo: { createdAt: json.data.repository.createdAt }, prs, allPrs, openCount };
+}
+
+const FAILED_CHECK_CONCLUSIONS = new Set(["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "ERROR"]);
+
+export function failingCheckName(
+  rollup: {
+    contexts?: {
+      nodes: Array<{
+        name?: string | null;
+        conclusion?: string | null;
+        context?: string | null;
+        state?: string | null;
+      } | null>;
+    };
+  } | null,
+): string | null {
+  for (const ctx of rollup?.contexts?.nodes ?? []) {
+    if (!ctx) continue;
+    if (ctx.conclusion && FAILED_CHECK_CONCLUSIONS.has(ctx.conclusion)) {
+      return ctx.name || "check";
+    }
+    if ((ctx.state === "FAILURE" || ctx.state === "ERROR") && ctx.context) {
+      return ctx.context;
+    }
+  }
+  return null;
 }
 
 const TURNAROUND_QUERY = `
@@ -653,7 +712,7 @@ export async function fetchAwaitingReview(
   owner: string,
   name: string,
   viewerLogin: string,
-): Promise<AwaitingReviewPR[]> {
+): Promise<{ prs: AwaitingReviewPR[]; issueCount: number }> {
   const searchQ = `is:pr is:open review-requested:@me repo:${owner}/${name}`;
   const res = await fetch(GQL_URL, {
     method: "POST",
@@ -674,7 +733,7 @@ export async function fetchAwaitingReview(
 
   const now = Date.now();
 
-  return json.data.search.nodes
+  const prs = json.data.search.nodes
     .filter((node): node is GqlPRNode => "number" in node)
     .map((node) => {
       const summary = parsePullRequestNode(node, viewerLogin);
@@ -702,4 +761,232 @@ export async function fetchAwaitingReview(
 
       return { ...summary, blockingSinceAt, blockingDays, isTeamRequest };
     });
+  return { prs, issueCount: json.data.search.issueCount };
+}
+
+// ── Today queue ───────────────────────────────────────────────────────────────
+
+export const TODAY_PAGE_SIZE = 30;
+
+const TODAY_QUERY = `
+query Today($reviewQ: String!, $authoredQ: String!, $ownedQ: String!) {
+  viewer { login name avatarUrl(size: 88) }
+  rateLimit { remaining resetAt cost }
+  review: search(query: $reviewQ, type: ISSUE, first: ${TODAY_PAGE_SIZE}) {
+    issueCount
+    nodes { ...TodayPR }
+  }
+  authored: search(query: $authoredQ, type: ISSUE, first: ${TODAY_PAGE_SIZE}) {
+    issueCount
+    nodes { ...TodayPR }
+  }
+  owned: search(query: $ownedQ, type: ISSUE, first: ${TODAY_PAGE_SIZE}) {
+    issueCount
+    nodes { ...TodayPR }
+  }
+}
+
+fragment TodayPR on PullRequest {
+  number
+  title
+  url
+  isDraft
+  updatedAt
+  createdAt
+  author { __typename login }
+  authorAssociation
+  repository { nameWithOwner }
+  reviewDecision
+  mergeStateStatus
+  reviewThreads(first: 20) { nodes { isResolved } }
+  reviews(last: 10) { nodes { state author { login } submittedAt } }
+  commits(last: 1) {
+    nodes {
+      commit {
+        statusCheckRollup {
+          state
+          contexts(first: 20) {
+            nodes {
+              ... on CheckRun { name conclusion }
+              ... on StatusContext { context state }
+            }
+          }
+        }
+      }
+    }
+  }
+  reviewRequests(first: 8) {
+    nodes {
+      requestedReviewer {
+        ... on User { login }
+        ... on Team { name slug }
+      }
+    }
+  }
+  timelineItems(first: 20, itemTypes: [REVIEW_REQUESTED_EVENT]) {
+    nodes {
+      ... on ReviewRequestedEvent {
+        createdAt
+        requestedReviewer {
+          ... on User { login }
+          ... on Team { name slug }
+        }
+      }
+    }
+  }
+}`;
+
+export interface QueuePullRequest {
+  number: number;
+  title: string;
+  url: string;
+  isDraft: boolean;
+  updatedAt: string;
+  createdAt: string;
+  authorLogin: string | null;
+  authorType: string;
+  authorAssociation: string;
+  repoNameWithOwner: string;
+  reviewDecision: PRSummary["reviewDecision"];
+  ciState: CiState | null;
+  failingCheck: string | null;
+  mergeStateStatus: string | null;
+  unresolvedCount: number;
+  changeRequesters: string[];
+  blockingSinceAt: string | null;
+}
+
+export interface TodayBucket {
+  nodes: QueuePullRequest[];
+  issueCount: number;
+}
+
+export interface TodayResult {
+  viewer: { login: string; name: string | null; avatarUrl: string };
+  rateLimit: { remaining: number; resetAt: string; cost: number } | null;
+  review: TodayBucket;
+  authored: TodayBucket;
+  owned: TodayBucket;
+}
+
+type GqlTodayPR = {
+  number: number;
+  title: string;
+  url: string;
+  isDraft: boolean;
+  updatedAt: string;
+  createdAt: string;
+  author: { __typename?: string; login?: string } | null;
+  authorAssociation: string;
+  repository: { nameWithOwner: string };
+  reviewDecision: PRSummary["reviewDecision"];
+  mergeStateStatus: string | null;
+  reviewThreads: { nodes: Array<{ isResolved: boolean }> };
+  reviews: {
+    nodes: Array<{
+      state: ReviewState;
+      author: { login: string } | null;
+      submittedAt: string | null;
+    }>;
+  };
+  commits: GqlPRNode["commits"];
+  reviewRequests: GqlPRNode["reviewRequests"];
+  timelineItems: GqlPRNode["timelineItems"];
+};
+
+interface GqlTodayResp {
+  data?: {
+    viewer: { login: string; name: string | null; avatarUrl: string };
+    rateLimit?: { remaining: number; resetAt: string; cost: number };
+    review: { issueCount: number; nodes: Array<GqlTodayPR | Record<string, never>> };
+    authored: { issueCount: number; nodes: Array<GqlTodayPR | Record<string, never>> };
+    owned: { issueCount: number; nodes: Array<GqlTodayPR | Record<string, never>> };
+  };
+  errors?: Array<{ message: string }>;
+}
+
+function parseQueueNode(node: GqlTodayPR, viewerLogin: string): QueuePullRequest {
+  const rollup = node.commits.nodes[0]?.commit.statusCheckRollup ?? null;
+  const latestByAuthor = new Map<string, { state: ReviewState; at: string }>();
+  for (const review of node.reviews.nodes) {
+    const author = review.author?.login;
+    if (!author || author === viewerLogin) continue;
+    if (review.state === "COMMENTED" || review.state === "PENDING" || !review.submittedAt) continue;
+    const existing = latestByAuthor.get(author);
+    if (!existing || review.submittedAt > existing.at) {
+      latestByAuthor.set(author, { state: review.state, at: review.submittedAt });
+    }
+  }
+  const changeRequesters: string[] = [];
+  for (const [author, { state }] of latestByAuthor) {
+    if (state === "CHANGES_REQUESTED") changeRequesters.push(author);
+  }
+
+  const requestTimes = node.timelineItems.nodes
+    .filter((item) => item.createdAt && item.requestedReviewer && "login" in item.requestedReviewer)
+    .filter((item) => item.requestedReviewer && "login" in item.requestedReviewer && item.requestedReviewer.login === viewerLogin)
+    .map((item) => item.createdAt as string);
+  const blockingSinceAt =
+    requestTimes.length > 0 ? requestTimes.reduce((max, time) => (time > max ? time : max)) : null;
+
+  return {
+    number: node.number,
+    title: node.title,
+    url: node.url,
+    isDraft: node.isDraft,
+    updatedAt: node.updatedAt,
+    createdAt: node.createdAt,
+    authorLogin: node.author?.login ?? null,
+    authorType: node.author?.__typename ?? "User",
+    authorAssociation: node.authorAssociation,
+    repoNameWithOwner: node.repository.nameWithOwner,
+    reviewDecision: node.reviewDecision,
+    ciState: rollup?.state ?? null,
+    failingCheck: failingCheckName(rollup),
+    mergeStateStatus: node.mergeStateStatus,
+    unresolvedCount: node.reviewThreads.nodes.filter((thread) => !thread.isResolved).length,
+    changeRequesters,
+    blockingSinceAt,
+  };
+}
+
+function parseBucket(
+  bucket: { issueCount: number; nodes: Array<GqlTodayPR | Record<string, never>> },
+  viewerLogin: string,
+): TodayBucket {
+  return {
+    issueCount: bucket.issueCount,
+    nodes: bucket.nodes
+      .filter((node): node is GqlTodayPR => "number" in node)
+      .map((node) => parseQueueNode(node, viewerLogin)),
+  };
+}
+
+export async function fetchToday(token: string, viewerLogin: string): Promise<TodayResult> {
+  const reviewQ = `is:open is:pr review-requested:${viewerLogin}`;
+  const authoredQ = `is:open is:pr author:${viewerLogin}`;
+  const ownedQ = `is:open is:pr user:${viewerLogin} -author:${viewerLogin}`;
+  const res = await fetch(GQL_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ query: TODAY_QUERY, variables: { reviewQ, authoredQ, ownedQ } }),
+  });
+  if (!res.ok) {
+    throw new Error(`GitHub API ${res.status}: ${await res.text()}`);
+  }
+  const json: GqlTodayResp = await res.json();
+  if (json.errors?.length) {
+    throw new Error(json.errors.map((e) => e.message).join("; "));
+  }
+  if (!json.data) throw new Error("Empty GraphQL response");
+  return {
+    viewer: json.data.viewer,
+    rateLimit: json.data.rateLimit ?? null,
+    review: parseBucket(json.data.review, viewerLogin),
+    authored: parseBucket(json.data.authored, viewerLogin),
+    owned: parseBucket(json.data.owned, viewerLogin),
+  };
 }

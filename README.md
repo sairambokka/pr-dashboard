@@ -44,7 +44,10 @@ token). No secrets stored anywhere but your own browser `localStorage`. Fully cl
 
 | Key | Action |
 |-----|--------|
-| `R` | Refresh now |
+| `J` / `K` | Move through the Today queue |
+| `O` | Open the selected pull request on GitHub |
+| `S` | Snooze the selected pull request for 4 hours |
+| `R` | Refresh |
 | `1` | Go to PRs tab |
 | `2` | Go to Insights tab |
 | `3` | Go to Linear tab |
@@ -58,7 +61,7 @@ Day-to-day use after the one-time OAuth setup below:
 
 1. Open **https://sairambokka.github.io/pr-dashboard/**.
 2. Click **Sign in with GitHub**, approve the read access.
-3. You land on the mission-control home — your repos and open PRs appear automatically.
+3. You land on Today — review requests, pull requests that came back to you, red builds, and pull requests on repositories you own.
 4. Click any repo to open its workspace.
 5. Allow browser notifications when prompted.
 

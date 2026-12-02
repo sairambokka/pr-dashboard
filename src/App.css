@@ -1746,6 +1746,11 @@ img.avatar {
   background: var(--color-neo-bg);
 }
 
+.kbd-row {
+  display: inline-flex;
+  gap: 8px;
+}
+
 .cheatsheet-table kbd {
   background: var(--color-neo-secondary);
   border: 2px solid var(--color-neo-ink);
@@ -2054,7 +2059,7 @@ img.avatar {
 
 .home-stat-strip {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 0;
   margin-bottom: 32px;
   border: 3px solid var(--color-neo-ink);
@@ -2089,6 +2094,52 @@ img.avatar {
 
 .home-review-row:hover {
   background: var(--color-neo-bg);
+}
+
+.queue-row.is-selected {
+  background: var(--color-neo-bg);
+  box-shadow: inset 6px 0 0 var(--color-neo-accent);
+}
+
+.queue-line {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 4px;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.queue-age {
+  opacity: 0.6;
+}
+
+.queue-blocker,
+.queue-ticket {
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.queue-blocker {
+  color: var(--color-neo-ink);
+  opacity: 1;
+}
+
+.queue-ticket.is-mismatch {
+  color: var(--color-neo-accent);
+  font-weight: 800;
+}
+
+.queue-collapsed {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 16px;
+  background: var(--color-neo-white);
 }
 
 .home-review-repo {

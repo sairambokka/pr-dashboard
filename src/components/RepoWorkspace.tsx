@@ -1,17 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
+  fetchAwaitingReview,
   fetchMyPRs,
   isCiFailed,
   type PRSummary,
 } from "../lib/github";
+import { blockerPhrase } from "../lib/queue";
 import {
   POLL_INSIGHTS_MS,
   POLL_LINEAR_MS,
 } from "../lib/constants";
 import type { NextAction } from "../lib/types";
 import {
+  adoptLegacySeen,
   loadSeen,
+  prSeenKey,
   saveSeen,
   saveLastRepo,
   type SeenEntry,
@@ -168,7 +172,7 @@ export function RepoWorkspace({
   onCheatsheet,
 }: RepoWorkspaceProps): React.JSX.Element {
   const isVisible = useIsVisible();
-  const [seen, setSeen] = useState<SeenMap>(loadSeen);
+  const [seen, setSeen] = useState<SeenMap>(() => adoptLegacySeen(loadSeen(), owner, repo));
   const [scope, setScope] = useState<"authored" | "all">("authored");
   const seenRef = useRef(seen);
   useEffect(() => {
@@ -176,8 +180,16 @@ export function RepoWorkspace({
   }, [seen]);
 
   // Save last visited repo on mount (and whenever owner/repo changes)
+  const repoKey = `${owner}/${repo}`;
+  const [seenScope, setSeenScope] = useState(repoKey);
+  if (seenScope !== repoKey) {
+    setSeenScope(repoKey);
+    setSeen(adoptLegacySeen(loadSeen(), owner, repo));
+  }
+
   useEffect(() => {
     saveLastRepo(owner, repo);
+    saveSeen(adoptLegacySeen(loadSeen(), owner, repo));
   }, [owner, repo]);
 
   useEffect(() => {
@@ -192,12 +204,12 @@ export function RepoWorkspace({
   });
 
   const viewer = data?.viewer ?? { login: "", name: null, avatarUrl: "" };
-  const prs = data?.prs ?? [];
-  const allPrs = data?.allPrs ?? [];
+  const prs = data?.prs ?? EMPTY_PRS;
+  const allPrs = data?.allPrs ?? EMPTY_PRS;
   const authoredCount = prs.length;
   const allCount = allPrs.length;
 
-  const lastFetchedStatsRef = useRef<Record<number, { totalComments: number; latestReviewSubmittedAt: string | null; ciState: PRSummary["ciState"] }>>({});
+  const lastFetchedStatsRef = useRef<Record<string, { totalComments: number; latestReviewSubmittedAt: string | null; ciState: PRSummary["ciState"] }>>({});
 
   useEffect(() => {
     if (!data) return;
@@ -212,20 +224,22 @@ export function RepoWorkspace({
 
     let seenChanged = false;
 
+    const prefix = `${owner}/${repo}#`;
     for (const pr of fresh) {
+      const key = prSeenKey(owner, repo, pr.number);
       const currentStats = {
         totalComments: pr.totalCommentCount,
         latestReviewSubmittedAt: pr.latestReviewSubmittedAt,
         ciState: pr.ciState,
       };
 
-      if (!(pr.number in prior)) {
-        next[pr.number] = currentStats;
+      if (!(key in prior)) {
+        next[key] = { ...currentStats, ...prior[key] };
         seenChanged = true;
       }
 
-      if (pr.number in lastStats) {
-        const prevStats = lastStats[pr.number];
+      if (key in lastStats) {
+        const prevStats = lastStats[key];
 
         const commentDelta = pr.totalCommentCount - prevStats.totalComments;
         if (shouldNotify && commentDelta > 0) {
@@ -253,12 +267,15 @@ export function RepoWorkspace({
         }
       }
 
-      nextStats[pr.number] = currentStats;
+      nextStats[key] = currentStats;
     }
 
+    const openNumbers = new Set((data.allPrs ?? []).map((pr) => pr.number));
     for (const key of Object.keys(next)) {
-      if (!fresh.some((p) => String(p.number) === key)) {
-        delete next[Number(key)];
+      if (!key.startsWith(prefix)) continue;
+      const number = Number(key.slice(prefix.length));
+      if (!openNumbers.has(number)) {
+        delete next[key];
         seenChanged = true;
       }
     }
@@ -269,13 +286,13 @@ export function RepoWorkspace({
       setSeen(next);
       saveSeen(next);
     }
-  }, [data?.prs, dataUpdatedAt, tab]);
+  }, [data, dataUpdatedAt, tab, owner, repo]);
 
   const unreadByPr = useMemo(() => {
     const map: Record<number, { unread: boolean; count: number }> = {};
     let total = 0;
     for (const pr of prs) {
-      const prior = seen[pr.number];
+      const prior = seen[prSeenKey(owner, repo, pr.number)];
       if (!prior) {
         map[pr.number] = { unread: false, count: 0 };
         continue;
@@ -294,7 +311,7 @@ export function RepoWorkspace({
       total += commentDelta;
     }
     return { map, total };
-  }, [prs, seen]);
+  }, [prs, seen, owner, repo]);
 
   useEffect(() => {
     setFaviconBadge(unreadByPr.total);
@@ -330,28 +347,35 @@ export function RepoWorkspace({
   }, [data?.prs, unreadByPr.map]);
 
   const markRead = useCallback((pr: PRSummary) => {
+    const key = prSeenKey(owner, repo, pr.number);
+    const prior = seenRef.current[key];
     const entry: SeenEntry = {
       totalComments: pr.totalCommentCount,
       latestReviewSubmittedAt: pr.latestReviewSubmittedAt,
       ciState: pr.ciState,
+      snoozedUntil: prior?.snoozedUntil,
+      snoozedUpdatedAt: prior?.snoozedUpdatedAt,
     };
-    const next = { ...seenRef.current, [pr.number]: entry };
+    const next = { ...seenRef.current, [key]: entry };
     setSeen(next);
     saveSeen(next);
-  }, []);
+  }, [owner, repo]);
 
   const markAllRead = useCallback(() => {
-    const next: SeenMap = {};
+    const next: SeenMap = { ...seenRef.current };
     for (const pr of prs) {
-      next[pr.number] = {
+      const key = prSeenKey(owner, repo, pr.number);
+      next[key] = {
         totalComments: pr.totalCommentCount,
         latestReviewSubmittedAt: pr.latestReviewSubmittedAt,
         ciState: pr.ciState,
+        snoozedUntil: next[key]?.snoozedUntil,
+        snoozedUpdatedAt: next[key]?.snoozedUpdatedAt,
       };
     }
     setSeen(next);
     saveSeen(next);
-  }, [prs]);
+  }, [prs, owner, repo]);
 
   const handlePrClick = (e: React.MouseEvent<HTMLAnchorElement>, pr: PRSummary) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
@@ -404,7 +428,20 @@ export function RepoWorkspace({
 
   const errorMessage = error instanceof Error ? error.message : error ? String(error) : null;
   const lastFetch = dataUpdatedAt > 0 ? dataUpdatedAt : null;
-  const tabPrsCount = authoredCount + allCount;
+  const openCount = data?.openCount ?? allCount;
+  const tabPrsCount = openCount;
+
+  const awaiting = useQuery({
+    queryKey: ["awaitingReview", owner, repo, viewer.login],
+    queryFn: () => fetchAwaitingReview(token, owner, repo, viewer.login),
+    refetchInterval: POLL_INSIGHTS_MS,
+    enabled: tab === "insights" && Boolean(viewer.login),
+  });
+  const reviewQueue = awaiting.data?.prs ?? [];
+  const reviewQueueOldestDays = reviewQueue.reduce<number | null>((oldest, pr) => {
+    if (pr.blockingDays == null) return oldest;
+    return oldest == null ? pr.blockingDays : Math.max(oldest, pr.blockingDays);
+  }, null);
 
   const anyError = Boolean(error);
   const liveState: "live" | "paused" | "error" = !isVisible
@@ -493,6 +530,12 @@ export function RepoWorkspace({
             <div className="banner banner-info">Loading PRs…</div>
           )}
 
+          {openCount > allPrs.length && (
+            <div className="banner banner-info">
+              Showing {allPrs.length} of {openCount} open pull requests.
+            </div>
+          )}
+
           <div className="scope-toggle -rotate-1">
             <button
               className="scope-btn"
@@ -544,6 +587,7 @@ export function RepoWorkspace({
                           <span className="sep">/</span>
                           <span>{pr.headRefName}</span>
                         </span>
+                        <Blocker pr={pr} />
                       </span>
                       <span className="ci-col">{ciIcon(pr.ciState)}</span>
                       <span className="comment-col mono">
@@ -606,6 +650,7 @@ export function RepoWorkspace({
                         <span className="pr-meta">
                           <span>{pr.headRefName}</span>
                         </span>
+                        <Blocker pr={pr} />
                       </span>
                       <span className="ci-col">{ciIcon(pr.ciState)}</span>
                       <span className="comment-col mono">
@@ -638,6 +683,8 @@ export function RepoWorkspace({
             repoCreatedAt={data.repo.createdAt}
             intervalMs={POLL_INSIGHTS_MS}
             nextAction={nextAction}
+            reviewQueueCount={awaiting.data ? reviewQueue.length : undefined}
+            reviewQueueOldestDays={reviewQueueOldestDays ?? undefined}
           />
         </main>
       )}
@@ -663,4 +710,20 @@ export function RepoWorkspace({
       )}
     </div>
   );
+}
+
+const EMPTY_PRS: PRSummary[] = [];
+
+function Blocker({ pr }: { pr: PRSummary }) {
+  const text = blockerPhrase({
+    isDraft: pr.isDraft,
+    ciState: pr.ciState,
+    failingCheck: pr.failingCheck,
+    reviewDecision: pr.reviewDecision,
+    changeRequesters: pr.changeRequesters,
+    unresolvedCount: pr.unresolvedThreads.length,
+    mergeStateStatus: pr.mergeStateStatus,
+  });
+  if (!text) return null;
+  return <span className="queue-blocker">{text}</span>;
 }

@@ -1,6 +1,5 @@
 const TEAM = { id: "team_acme", key: "ACME", name: "Acme" };
 
-const IN_REVIEW = { id: "state_review", name: "In Review", type: "started", color: "#f2c94c" };
 const IN_PROGRESS = { id: "state_progress", name: "In Progress", type: "started", color: "#5e6ad2" };
 const TODO = { id: "state_todo", name: "Todo", type: "unstarted", color: "#bec2c8" };
 
@@ -69,7 +68,7 @@ function openIssues(): unknown {
             url: "https://linear.app/acme/issue/ACME-12",
             priority: 2,
             updatedAt: isoDaysAgo(0),
-            state: IN_REVIEW,
+            state: TODO,
             cycle,
           },
           {

@@ -42,28 +42,89 @@ export interface SeenEntry {
   totalComments: number;
   latestReviewSubmittedAt: string | null;
   ciState: CiState | null;
+  /** Epoch ms. Wakes at this time, or sooner when the pull request's updatedAt changes. */
   snoozedUntil?: number;
+  /** updatedAt captured when the snooze was set. */
+  snoozedUpdatedAt?: string;
 }
 
-export type SeenMap = Record<number, SeenEntry>;
+/** Keys are `owner/repo#number`. Legacy saves used the pull request number alone. */
+export type SeenMap = Record<string, SeenEntry>;
+
+export const SNOOZE_MS = 4 * 60 * 60 * 1000;
+
+export function prSeenKey(owner: string, repo: string, number: number): string {
+  return `${owner}/${repo}#${number}`;
+}
+
+function normalizeSeenEntry(value: number | SeenEntry): SeenEntry {
+  if (typeof value === "number") {
+    return { totalComments: value, latestReviewSubmittedAt: null, ciState: null };
+  }
+  return value;
+}
 
 export function loadSeen(): SeenMap {
   try {
     const raw = localStorage.getItem(SEEN_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<number, number | SeenEntry>;
+    const parsed = JSON.parse(raw) as Record<string, number | SeenEntry>;
     const out: SeenMap = {};
     for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === "number") {
-        out[Number(k)] = { totalComments: v, latestReviewSubmittedAt: null, ciState: null };
-      } else {
-        out[Number(k)] = v;
-      }
+      out[k] = normalizeSeenEntry(v);
     }
     return out;
   } catch {
     return {};
   }
+}
+
+/**
+ * Move number-only keys onto the repo being opened. Two repositories can both
+ * have pull request 42, and the old map stored them as one entry.
+ */
+export function adoptLegacySeen(seen: SeenMap, owner: string, repo: string): SeenMap {
+  let changed = false;
+  const next: SeenMap = { ...seen };
+  for (const [key, entry] of Object.entries(seen)) {
+    if (!/^\d+$/.test(key)) continue;
+    const dest = prSeenKey(owner, repo, Number(key));
+    if (!(dest in next)) next[dest] = entry;
+    delete next[key];
+    changed = true;
+  }
+  return changed ? next : seen;
+}
+
+export function isSnoozed(entry: SeenEntry | undefined, updatedAt: string, now = Date.now()): boolean {
+  if (!entry?.snoozedUntil) return false;
+  if (entry.snoozedUpdatedAt && updatedAt !== entry.snoozedUpdatedAt) return false;
+  return now < entry.snoozedUntil;
+}
+
+const SNOOZE_KEY = "pr-dashboard.snooze";
+
+export type SnoozeMap = Record<string, { until: number; updatedAt: string }>;
+
+export function loadSnoozes(): SnoozeMap {
+  try {
+    const raw = localStorage.getItem(SNOOZE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as SnoozeMap;
+  } catch {
+    return {};
+  }
+}
+
+export function saveSnoozes(snoozes: SnoozeMap): void {
+  localStorage.setItem(SNOOZE_KEY, JSON.stringify(snoozes));
+}
+
+export function snoozeActive(snoozes: SnoozeMap, key: string, updatedAt: string, now = Date.now()): boolean {
+  const entry = snoozes[key];
+  if (!entry) return false;
+  if (entry.updatedAt !== updatedAt) return false;
+  return now < entry.until;
 }
 
 export function saveSeen(seen: SeenMap): void {

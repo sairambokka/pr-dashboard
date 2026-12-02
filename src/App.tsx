@@ -12,8 +12,6 @@ import { RepoWorkspace } from "./components/RepoWorkspace";
 import { ThemeToggle } from "./components/ThemeToggle";
 import "./App.css";
 
-const REPO_HOME_POLL_MS = 60_000;
-
 export default function App() {
   const route = useRoute();
   const [settings, setSettings] = useState<Settings>(loadSettings);
@@ -126,7 +124,11 @@ export default function App() {
         <RepoHome
           token={settings.token}
           viewerLogin={viewerLogin ?? ""}
-          intervalMs={REPO_HOME_POLL_MS}
+          intervalMs={settings.intervalSec * 1000}
+          hideBots={settings.hideBots ?? true}
+          linearApiKey={settings.linearApiKey}
+          onSettings={() => setShowSettings(true)}
+          onCheatsheet={() => setShowCheatsheet(true)}
         />
       </div>
     </>

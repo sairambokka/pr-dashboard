@@ -193,7 +193,7 @@ function ContribPanel({
               const y = svgH - barHeight;
               return (
                 <rect
-                  key={week.w}
+                  key={`${week.w}-${i}`}
                   x={x}
                   y={y}
                   width={barNetW}
@@ -209,8 +209,8 @@ function ContribPanel({
         </svg>
 
         <div className="y-axis-labels">
-          {yLabels.map((v) => (
-            <span key={v} className="mono">
+          {yLabels.map((v, i) => (
+            <span key={`y-${i}`} className="mono">
               {v}
             </span>
           ))}
@@ -221,7 +221,7 @@ function ContribPanel({
             const week = chartWeeks[idx];
             if (!week) return null;
             const label = fmt.format(new Date(week.w * 1000)).toUpperCase();
-            return <span key={week.w}>{label}</span>;
+            return <span key={`x-${idx}`}>{label}</span>;
           })}
         </div>
       </div>
