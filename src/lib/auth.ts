@@ -1,4 +1,5 @@
 import { loadLastRepo } from "./storage";
+import { enterMockSession, mockSessionEnabled } from "../dev/mockSession";
 
 /**
  * GitHub OAuth Web Application Flow (browser side).
@@ -20,7 +21,7 @@ const STATE_KEY = "pr-dashboard.oauth-state";
 const AUTHORIZE_URL = "https://github.com/login/oauth/authorize";
 
 export function authConfigured(): boolean {
-  return Boolean(CLIENT_ID && WORKER_URL);
+  return mockSessionEnabled() || Boolean(CLIENT_ID && WORKER_URL);
 }
 
 function randomState(): string {
@@ -36,6 +37,12 @@ function redirectUri(): string {
 
 /** Redirect the browser to GitHub's authorize page. Does not return. */
 export function beginLogin(): void {
+  if (mockSessionEnabled()) {
+    enterMockSession();
+    window.location.hash = "#/";
+    window.location.reload();
+    return;
+  }
   if (!authConfigured()) {
     throw new Error("OAuth not configured (missing VITE_GH_CLIENT_ID / VITE_AUTH_WORKER_URL)");
   }
