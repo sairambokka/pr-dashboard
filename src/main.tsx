@@ -4,9 +4,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "./index.css";
 import App from "./App";
 import { applyTheme, resolveInitial } from "./lib/theme";
+import { installMockSession } from "./dev/mockSession";
 
 // Safety net — idempotent with the inline head script in index.html.
 applyTheme(resolveInitial());
+installMockSession();
 
 const queryClient = new QueryClient({
   defaultOptions: {
